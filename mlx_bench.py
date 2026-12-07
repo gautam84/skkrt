@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-mlx_bench.py — benchmark oMLX vs mlx_lm.server over their OpenAI-compatible APIs.
+mlx_bench.py — benchmark oMLX vs mlx_lm.server / mlx_vlm.server over their OpenAI-compatible APIs.
 
 Run ONE server at a time (same model weights, same quant), bench it, save JSON,
 then compare.
@@ -55,10 +55,27 @@ def make_prompt(approx_tokens: int, prefix: str | None = None) -> str:
     )
 
 
+IMAGE_URI = None  # set by --image: data URI sent with every request (VLM benchmark)
+
+
+def build_content(prompt):
+    if not IMAGE_URI:
+        return prompt
+    return [{"type": "image_url", "image_url": {"url": IMAGE_URI}},
+            {"type": "text", "text": prompt}]
+
+
 async def one_request(client, base_url, model, prompt, max_tokens, api_key):
+    try:
+        return await _one_request(client, base_url, model, prompt, max_tokens, api_key)
+    except httpx.HTTPError as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+async def _one_request(client, base_url, model, prompt, max_tokens, api_key):
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": build_content(prompt)}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
@@ -157,6 +174,7 @@ async def bench(a):
     timeout = httpx.Timeout(a.timeout, connect=10)
     limits = httpx.Limits(max_connections=max(a.concurrency) + 4)
     async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
+        await wait_for_server(client, a)
         # warmup (loads model, compiles kernels)
         print(f"[{a.name}] warmup x{a.warmup} ...", flush=True)
         for _ in range(a.warmup):
@@ -209,6 +227,33 @@ async def bench(a):
                                 "speedup": (cold / pct(warm, 50)) if cold and warm else None,
                                 "rows": rows}
     return results
+
+
+async def wait_for_server(client, a):
+    url = f"{a.base_url}/models"
+    headers = {"Authorization": f"Bearer {a.api_key}"} if a.api_key else {}
+    deadline = time.time() + a.wait
+    last = None
+    while time.time() < deadline:
+        try:
+            r = await client.get(url, headers=headers, timeout=5)
+            ids = []
+            if r.status_code == 200:
+                try:
+                    ids = [m.get("id") for m in (r.json().get("data") or [])]
+                except ValueError:
+                    pass
+            print(f"[{a.name}] server up at {a.base_url} (GET /models -> HTTP {r.status_code}); "
+                  f"models: {ids[:10]}", flush=True)
+            if ids and a.model not in ids:
+                print(f"[{a.name}] WARNING: --model {a.model!r} not in /models list", flush=True)
+            return
+        except (httpx.HTTPError, ValueError) as e:
+            last = f"{type(e).__name__}: {e}"
+        await asyncio.sleep(2)
+    sys.exit(f"[{a.name}] no server at {url} after {a.wait}s ({last}).\n"
+             f"  - is the server running?  lsof -nP -iTCP -sTCP:LISTEN | grep -E '8000|8080'\n"
+             f"  - does --base-url match its host/port and end in /v1?")
 
 
 def fmt(x, unit=""):
@@ -281,6 +326,8 @@ def main():
     r.add_argument("--cache-prompt", type=int, default=8192)
     r.add_argument("--cache-repeats", type=int, default=4)
     r.add_argument("--timeout", type=float, default=900)
+    r.add_argument("--wait", type=float, default=120, help="seconds to wait for server to come up")
+    r.add_argument("--image", help="image file to attach to every request (VLM benchmark)")
     c = sub.add_parser("compare")
     c.add_argument("files", nargs="+")
     a = ap.parse_args()
@@ -291,6 +338,11 @@ def main():
     a.prompt_sizes = [int(x) for x in a.prompt_sizes.split(",")]
     a.concurrency = [int(x) for x in a.concurrency.split(",")]
     a.model = os.path.expanduser(a.model)
+    if a.image:
+        import base64, mimetypes
+        global IMAGE_URI
+        mime = mimetypes.guess_type(a.image)[0] or "image/png"
+        IMAGE_URI = f"data:{mime};base64," + base64.b64encode(open(os.path.expanduser(a.image), "rb").read()).decode()
     res = asyncio.run(bench(a))
     with open(a.out, "w") as f:
         json.dump(res, f, indent=2)
