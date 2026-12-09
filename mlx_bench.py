@@ -209,7 +209,7 @@ async def bench(a):
                       f"p95 {fmt(s['ttft_s']['p95'],'s')} | err {s['errors']}", flush=True)
 
         if "cache" in a.scenarios:
-            prefix = f"[shared-prefix {nonce()}]"
+            prefix = f"[shared-prefix {a.cache_id or nonce()}]"
             base = make_prompt(a.cache_prompt, prefix=prefix)
             rows = []
             for i in range(a.cache_repeats):
@@ -325,6 +325,7 @@ def main():
     r.add_argument("--concur-rounds", type=int, default=2)
     r.add_argument("--cache-prompt", type=int, default=8192)
     r.add_argument("--cache-repeats", type=int, default=4)
+    r.add_argument("--cache-id", help="fixed prefix id; reuse the same id after a server restart to test SSD cache persistence")
     r.add_argument("--timeout", type=float, default=900)
     r.add_argument("--wait", type=float, default=120, help="seconds to wait for server to come up")
     r.add_argument("--image", help="image file to attach to every request (VLM benchmark)")
