@@ -1,148 +1,132 @@
-Here are the same tests as plain commands. Use 3 terminal tabs. Run one server at a time: stop it with Ctrl+C before starting the next.
+A **30–40 minute plan**: it covers everything left except "more samples" (optional at the end). 📸 marks when to take a screenshot.
 
-## 0. Setup (every tab, once)
+## 0. Setup (once)
+- Quit **Teams, Edge and Chrome** (Cmd+Q).
+- Open 2 terminal tabs and run this in **both**:
 ```bash
-cd <folder with mlx_bench.py> && source .venv/bin/activate
-export M=~/models
-export G4=<gemma-4b-folder> T4=<4b-text-folder> T9=<9b-text-folder>
-mkdir -p results
-# export BENCH_API_KEY=<key>   # if oMLX needs it
+cd ~/Documents/skkrt && source .venv/bin/activate
+export M=~/hydra/models
+# export BENCH_API_KEY=<key>   # only if oMLX asks for one
 ```
-- **Tab 1** runs the server. **Tab 2** runs the benchmark. **Tab 3** logs memory.
-- Quit the oMLX menu bar app first, so nothing else is using port 8000.
+- In **Tab 2 only**, paste this helper for the output check:
+```bash
+parity() {
+python - "$@" <<'EOF'
+import sys, os, httpx
+port, model, out = sys.argv[1:4]
+h = {"Authorization": f"Bearer {os.environ['BENCH_API_KEY']}"} if os.environ.get("BENCH_API_KEY") else {}
+r = httpx.post(f"http://127.0.0.1:{port}/v1/chat/completions", headers=h, timeout=600,
+  json={"model": model, "temperature": 0, "max_tokens": 200,
+        "messages": [{"role": "user", "content": "Explain how a hash map works in exactly five sentences."}]})
+open(out, "w").write(r.json()["choices"][0]["message"]["content"])
+print(open(out).read())
+EOF
+}
+```
 
-**Memory logger (Tab 3).** Start it before each benchmark and stop it with Ctrl+C afterwards. Change `<name>` each time:
+## 1. MLX version check (Tab 2)
 ```bash
-while true; do echo "$(date +%T) $(sysctl -n vm.swapusage)"; sleep 2; done | tee results/mem_<name>.log
+which omlx
+find ~/Applications /Applications ~/.omlx -maxdepth 9 -type d -name "mlx*.dist-info" 2>/dev/null
 ```
+📸 **SS 1:** the output
 
-## 1. Record the setup
+## 2. oMLX session: T4 redo, plus oMLX answers for all 3 models
+**Tab 1**
 ```bash
-{ sw_vers; sysctl -n hw.memsize; python --version; pip show mlx mlx-lm mlx-vlm | grep -E '^(Name|Version)'; omlx --version; du -sh $M/$G4 $M/$T4 $M/$T9; } | tee results/env.txt
-```
-
-## 2. Find why oMLX is slower on long prompts (T9)
-**2a. mlx_lm**
-```bash
-# Tab 1
-mlx_lm.server --model $M/$T9 --port 8080
-# Tab 2
-python mlx_bench.py run --name mlx_lm --base-url http://127.0.0.1:8080/v1 --model $M/$T9 \
-  --scenarios prefill --prompt-sizes 2048,8192 --runs 5 --out results/t9_diag_mlxlm.json
-```
-**2b. oMLX A: no SSD cache, small RAM cache**
-```bash
-# Tab 1
-omlx serve --model-dir $M --port 8000 --memory-guard-gb 11 --hot-cache-max-size 5%
-# Tab 2
-python mlx_bench.py run --name omlx_A --base-url http://127.0.0.1:8000/v1 --model $T9 \
-  --scenarios prefill --prompt-sizes 2048,8192 --runs 5 --out results/t9_diag_omlxA.json
-```
-**2c. oMLX B: SSD cache on**
-```bash
-# Tab 1
 omlx serve --model-dir $M --port 8000 --memory-guard-gb 11 --paged-ssd-cache-dir ~/.omlx/cache
-# Tab 2
-python mlx_bench.py run --name omlx_B --base-url http://127.0.0.1:8000/v1 --model $T9 \
-  --scenarios prefill --prompt-sizes 2048,8192 --runs 5 --out results/t9_diag_omlxB.json
 ```
-**2d. Compare**
+**Tab 2: T4 run 1 redo**
 ```bash
-python mlx_bench.py compare results/t9_diag_mlxlm.json results/t9_diag_omlxA.json results/t9_diag_omlxB.json
+python mlx_bench.py run --name omlx_run1 --base-url http://127.0.0.1:8000/v1 --model qwen3.5-4b \
+  --scenarios cache --cache-prompt 16384 --cache-repeats 8 --cache-id t4zz91 --out results/t4_cache_omlx1.json
+```
+📸 **SS 2:** the `cache turn 0`–`7` lines (turn 0 should be about 11 s)
+
+**Tab 2: oMLX answers for the output check**
+```bash
+parity 8000 qwen3.5-4b results/t4_parity_omlx.txt
+parity 8000 qwen3.5-9b results/t9_parity_omlx.txt
+parity 8000 gemma4b    results/g4_parity_omlx.txt
+```
+(No screenshot yet.)
+
+## 3. G4 cache test
+**3a.** Tab 1: Ctrl+C, then:
+```bash
+mlx_vlm.server --model $M/gemma4b --port 8080
+```
+Tab 2:
+```bash
+python mlx_bench.py run --name baseline --base-url http://127.0.0.1:8080/v1 --model $M/gemma4b \
+  --scenarios cache --cache-prompt 16384 --cache-repeats 8 --cache-id g4qq71 --out results/g4_cache_base.json
+parity 8080 $M/gemma4b results/g4_parity_base.txt
 ```
 
-## 3. Cache test with more repeats, plus SSD restart test
-Repeat this for each model:
-| Model | `$X` | Baseline server | `$P` (prompt size) |
-|---|---|---|---|
-| T9 | `$T9` | `mlx_lm.server` | 8192 |
-| T4 | `$T4` | `mlx_lm.server` | 16384 |
-| G4 | `$G4` | `mlx_vlm.server` | 16384 |
-
+**3b.** Tab 1: Ctrl+C, then:
 ```bash
-export X=$T9 P=8192 TAG=t9      # change for each model
-```
-**3a. Baseline**
-```bash
-# Tab 1
-mlx_lm.server --model $M/$X --port 8080        # use mlx_vlm.server for G4
-# Tab 2
-python mlx_bench.py run --name baseline --base-url http://127.0.0.1:8080/v1 --model $M/$X \
-  --scenarios cache --cache-prompt $P --cache-repeats 8 --cache-id bench_$TAG \
-  --out results/${TAG}_cache_base.json
-```
-**3b. oMLX run 1**
-```bash
-# Tab 1
 omlx serve --model-dir $M --port 8000 --memory-guard-gb 11 --paged-ssd-cache-dir ~/.omlx/cache
-# Tab 2
-python mlx_bench.py run --name omlx_run1 --base-url http://127.0.0.1:8000/v1 --model $X \
-  --scenarios cache --cache-prompt $P --cache-repeats 8 --cache-id bench_$TAG \
-  --out results/${TAG}_cache_omlx1.json
 ```
-**3c. Restart oMLX, then run 2 with the same `--cache-id`**
+Tab 2:
 ```bash
-# Tab 1: Ctrl+C, then the same serve command again
-omlx serve --model-dir $M --port 8000 --memory-guard-gb 11 --paged-ssd-cache-dir ~/.omlx/cache
-# Tab 2
-python mlx_bench.py run --name omlx_restart --base-url http://127.0.0.1:8000/v1 --model $X \
-  --scenarios cache --cache-prompt $P --cache-repeats 8 --cache-id bench_$TAG \
-  --out results/${TAG}_cache_omlx2.json
+python mlx_bench.py run --name omlx_run1 --base-url http://127.0.0.1:8000/v1 --model gemma4b \
+  --scenarios cache --cache-prompt 16384 --cache-repeats 8 --cache-id g4qq71 --out results/g4_cache_omlx1.json
 ```
-**3d. Compare**
-```bash
-python mlx_bench.py compare results/${TAG}_cache_base.json results/${TAG}_cache_omlx1.json results/${TAG}_cache_omlx2.json
-```
-Check `omlx_restart`'s **cold TTFT**. If it's close to the warm TTFT, the SSD cache survived the restart.
 
-## 4. More samples (with the memory logger running in Tab 3)
+**3c.** Tab 1: Ctrl+C, then the **same** `omlx serve` command again. Tab 2:
 ```bash
-export X=$G4 TAG=g4      # then T4, then T9
+python mlx_bench.py run --name omlx_restart --base-url http://127.0.0.1:8000/v1 --model gemma4b \
+  --scenarios cache --cache-prompt 16384 --cache-repeats 8 --cache-id g4qq71 --out results/g4_cache_omlx2.json
+```
+📸 **SS 3:** the 3c `cache turn 0`–`7` lines
+
+**3d.** Tab 2:
+```bash
+python mlx_bench.py compare results/g4_cache_base.json results/g4_cache_omlx1.json results/g4_cache_omlx2.json
+```
+📸 **SS 4:** the "Prefix cache" table
+
+## 4. mlx_lm answers for the output check (T4, T9)
+Tab 1: Ctrl+C, then:
+```bash
+mlx_lm.server --model $M/qwen3.5-4b --port 8080
+```
+Tab 2:
+```bash
+parity 8080 $M/qwen3.5-4b results/t4_parity_base.txt
+```
+Tab 1: Ctrl+C, then:
+```bash
+mlx_lm.server --model $M/qwen3.5-9b --port 8080
+```
+Tab 2:
+```bash
+parity 8080 $M/qwen3.5-9b results/t9_parity_base.txt
+```
+Tab 1: Ctrl+C (stop the server).
+
+## 5. Compare the outputs (Tab 2)
+```bash
+for t in g4 t4 t9; do echo "== $t"; diff results/${t}_parity_base.txt results/${t}_parity_omlx.txt && echo IDENTICAL; done
+```
+📸 **SS 5:** the output
+
+## 6. Optional: more samples for T9 only (~40 min)
+```bash
 export F="--runs 5 --warmup 3 --concur-rounds 4 --concurrency 1,2,4,8 --prompt-sizes 512,2048,8192 --cache-repeats 6"
 ```
-**4a. Baseline**
+Tab 1: `mlx_lm.server --model $M/qwen3.5-9b --port 8080`. Tab 2:
 ```bash
-# Tab 1
-mlx_vlm.server --model $M/$X --port 8080       # use mlx_lm.server for T4/T9
-# Tab 2
-python mlx_bench.py run --name baseline --base-url http://127.0.0.1:8080/v1 --model $M/$X $F \
-  --out results/${TAG}_full_base.json
+python mlx_bench.py run --name mlx_lm --base-url http://127.0.0.1:8080/v1 --model $M/qwen3.5-9b $F --out results/t9_full_base.json
 ```
-**4b. oMLX**
+Tab 1: Ctrl+C, then `omlx serve ...` (as in step 2). Tab 2:
 ```bash
-# Tab 1
-omlx serve --model-dir $M --port 8000 --memory-guard-gb 11 --paged-ssd-cache-dir ~/.omlx/cache
-# Tab 2
-python mlx_bench.py run --name omlx --base-url http://127.0.0.1:8000/v1 --model $X $F \
-  --out results/${TAG}_full_omlx.json
+python mlx_bench.py run --name omlx --base-url http://127.0.0.1:8000/v1 --model qwen3.5-9b $F --out results/t9_full_omlx.json
+python mlx_bench.py compare results/t9_full_base.json results/t9_full_omlx.json
 ```
-**4c. Compare**
-```bash
-python mlx_bench.py compare results/${TAG}_full_base.json results/${TAG}_full_omlx.json
-```
-If the swap line in `mem_*.log` keeps growing during the T9 run at 8 requests at once, drop that row.
+📸 **SS 6:** all the tables (2–3 screenshots)
 
-## 5. Output check (once per model, with each server running in turn)
-```bash
-# Baseline server on 8080:
-curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
-  -d "{\"model\":\"$M/$X\",\"temperature\":0,\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"Explain how a hash map works in exactly five sentences.\"}]}" \
-  | python -c "import sys,json;print(json.load(sys.stdin)['choices'][0]['message']['content'])" > results/${TAG}_parity_base.txt
-
-# oMLX on 8000:
-curl -s http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer $BENCH_API_KEY" \
-  -d "{\"model\":\"$X\",\"temperature\":0,\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"Explain how a hash map works in exactly five sentences.\"}]}" \
-  | python -c "import sys,json;print(json.load(sys.stdin)['choices'][0]['message']['content'])" > results/${TAG}_parity_omlx.txt
-
-diff results/${TAG}_parity_base.txt results/${TAG}_parity_omlx.txt
-```
-Empty output means identical. Small wording differences are fine.
-
-## Between runs
-- Wait about 2 minutes between servers so the Mac can cool down. Keep it plugged in.
-
-## When finished
-```bash
-zip -r results.zip results
-```
-Upload the zip here, and I'll build the combined report.
+## 7. Send me
+- SS 1–5, plus SS 6 if you ran it.
+- Label each one, e.g. "SS 3".
+- I'll then build the final combined report.
